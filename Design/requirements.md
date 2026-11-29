@@ -55,8 +55,8 @@ The application shall display the events played by the accompaniment on the pian
 
 The application shall display the following items in addition:
 
-- The genre of the music, e.g. JAZZ, POP, FUNK, SAMBA etc.
-- The genre variation, e.g. BALLAD, SLOW, FAST, STRAIGHT, GROOVE, SWING, SHUFFLE
+- The genre of the music, e.g. JAZZ, POP, FUNK, LATIN etc.
+- The groove, e.g. STRAIGHT, SWING, SHUFFLE
 - The current signature (3/4, 4/4 etc.)
 - The current position of the beat in the bar
 - The current speed of play in Beats Per Minute (BPM)
@@ -97,6 +97,8 @@ The application shall be able to play back all tracks.
 
 The application shall be able to save and load tracks, tunes, or training sets as events. See the training section for the format specification.
 
+The application shall not store events with INVALID type and ignore events with any type other than specified on reading.
+
 # Functional requirements
 
 The application shall be silent if no user inputs have been provided in the entire time horizon. This defines also the stopping behavior.
@@ -107,7 +109,7 @@ The application shall always accompaniment when the human user is playing.
 
 Note that silence or a rhythmic drum part is equally feasible way of accompaniment as any other music.
 
-If the desire is set to stop, the accompaniment shall transition to ENDING and eventually go to SILENCE on all parts after [MAX_CONTINUE_BARS] bars.
+If the desire is set to stop, the accompaniment shall transition to ENDING and eventually go to SILENCE on all parts after [MAX_CONTINUE_BARS](2) bars.
 
 The application shall automatically detect the style, variation, bar variation, chord, chord function in the music, and play the respective accompaniment pattern.
 
@@ -118,6 +120,16 @@ The application shall continue playing if the human player does not provide inpu
 The application shall automatically add fills, breaks, accents, and solos, where it feels them to be necessary.
 
 The application shall not try to override the users input such that the music sounds obviously dissonant. Instead, if the user plays notes dissonant to the accompaniment, the dissonant parts shall softly fade and adapt to users inputs. This is specifically important for bass. Example: If the user plays a walking bass in the left, the accompaniment shall try to imitate it with tha bass part, not play a contradictive pattern. If it is not possible, the bass shall go silent. Same is true for automatically generated solos.
+
+The application shall play the predicted events if they are closer than [MAX_PLAY_THRESHOLD](0.01) seconds in the future.
+
+The application shall constantly check the next predicted event.
+
+The application shall keep track of already pressed or played events and ignore multiple NOTE_ON events in case the specific note is already played or if the time difference between the on and off events is smaller than [MAX_PLAY_THRESHOLD].
+
+The application shall disregard ignored events for auto-regression.
+
+The application shall automatically play note-off events for notes which have passed their predicted duration interval.
 
 # Architecture
 
@@ -131,19 +143,32 @@ The application shall have a GUI, which contains all other modules and provides 
 
 The network shall implement a time-based transformer.
 
+The network shall memorize all its outputs and put at most [MAX_INPUT_EVENTS](100) most recent valid outputs and user inputs in the input.
+
+The events marked INVALID shall be ignored during the auto-regression.
+
+In case that the user inputs are conflicting with the events produced by the network, the user inputs shall be given priority.
+
 The input MIDI events are encoded as tokens, one token per event.
 
-Each token has the following attributes:
+Each token has the following trained attributes:
 
 - Part of the event, which is one of HUMAN, DRUMS, BASS, PAD, RHYTHM
-- Relative time to the current timer in milliseconds
-- Event type, which is one of NOTE_ON, NOTE_OFF, CHORD, BEAT, VARIATION
-- Pitch of the note as a number between 0 and 128
-- Velocity of the note as a number between 0 and 128
+- Relative time to the current timer in seconds
+- Event type, which is one of INVALID, NOTE_ON, NOTE_OFF, CHORD, BEAT, VARIATION
+- Pitch of the note as a number between 0 and 127
+- Velocity of the note as a number between 0 and 127
+- Duration is a number between 0 and 10 sec
+- Phrase, which is a [MAX_PHRASE_LENGTH](5) sequence of a (DEGREE, MODIFIER, ROLE), where DEGREE is one of the 0, 1, 2, ..., 7, MODIFIER is one of the STRAIGHT, FLAT, SHARP, and ROLE is one of the NOTHING, SUBSTITUTION, PASSING. The DEGREE of zero marks an unknown phrase.
+- Chord, which is a sequence of DEGREE, MODIFIER, QUALIFIER, EXT1, MODIFIER, EXT2, MODIFIER where DEGREE is one of the 0, 1, 2, ... 7, QUALIFIER is one of the MINOR, MAJOR, SUSPENDED, DOMINANT, DIMINISHED and EXT1 and EXT2 are one of the ADD9, ADD11, ADD13 and the MODIFIER is one of the STRAIGHT, FLAT, SHARP.
+- Position is a number between 1 and [MAX_PHRASE_LENGTH]
+- Signature, which is one of the 2/4, 3/4, 4/4, 6/8, and 5/4
+- Beat, which is one of the 1, ..., 6
+- BPM, which is a number between -1 and 1 linearly representing -1 = 40 and 1 = 260
+- Variation, which is one of the SILENCE, INTRO, ENDING, VERSE, CHORUS, BRIDGE, FILL, BREAK
+- Intensity of the variation, which is SILENCE, SOFT, MODERATE, HARD
 
-Each token shall pass an encoder, which is implemented as MLP.
-
-The part, type, and pitch shall be encoded as one hot.
+## Encodings
 
 The time shall be encoded as a number between -1 and 1, -1 meaning infinite in the past, zero meaning current time, and 1 meaning future.
 
@@ -153,13 +178,54 @@ The time shall be encoded as an extra input, not as positional encoding, since t
 
 Each encoded token shall the transformer in the order of relative time.
 
+The part, event type, and pitch inputs shall first be represented as one-hot vectors of dimension [MAX_PITCH_DIMENSION](88). The vector [1, 0, ...] corresponds to pitch of 21. The vector [0, ..., 1] corresponds to 108. 
+
+Pitches which are outside of the range of a piano keyboard shall be ignored in the input. During inference the MIDI controller shall not propagate such events to the network. During training the data loader shall not create events/tokens.
+
+All tokens shall share learned MLP encoders that transform these vectors into dense vectors. 
+
+The pitch encoder shall produce a learned pitch embedding with [PITCH_EMBEDDING_SIZE](32) values.
+
+Non-note events and events shall use an zero vector marking invalid pitch.
+
 The transformer shall return a latent feature vector, which is processed by multiple heads. The feature vector shall be obtained by an MPL combined with pooling applied to the output of the transformer block.
 
 There shall be separate instrument heads for drums, bass, pad, and rhythm. This distinction allows adding or removing heads in the future without changing the entire architecture.
 
-Each instrument head shall return a constant specified number of predicted tokens in the same format as input tokens for the specific part.
+Each instrument head shall return a constant specified number of predicted [MAX_OUTPUT_EVENTS](10) tokens in the same format as input tokens for the specific part.
 
-The network shall be auto-regressive in the sense that it memorizes all its outputs and presents the outputs in the input.
+## Desire 
+
+The desire shall contain the following entries
+
+- Genre, which is one of the JAZZ, POP, FUNK, LATIN
+- Style, which is one of the STRAIGHT, SWING, SHUFFLE
+- Signature, which is one of the 2/4, 3/4, 4/4, 6/8, and 5/4
+- BPM, which is a number between -1 and 1 linearly representing -1 = 40 and 1 = 260
+- Variation, which is one of the SILENCE, INTRO, ENDING, VERSE, CHORUS, BRIDGE, FILL, BREAK
+- Intensity of the variation, which is SILENCE, SOFT, MODERATE, HARD
+
+It shall be be encoded the same way as an event containing the properties in the desire.
+
+## Network layout
+
+The transformer network shall have the following layout
+
+- 4 transformer encoder layers,
+- 256-dimensional hidden state,
+- 8 attention heads,
+- 1024-dimensional MLP layer,
+- [MAX_INPUT_EVENTS] maximum input events,
+- Four separate output heads,
+- [MAX_OUTPUT_EVENTS] output slots per instrument.
+
+## Network output
+
+Each instrument head shall return exactly [MAX_OUTPUT_EVENTS] tokens as output ordered by the predicted relative time.
+
+The application shall publish valid tokens and schedule published tokens to the input cache.
+
+A new inference call shall occur for each human MIDI event or after [MAX_PREDICTION_DELAY](50) milliseconds.
 
 # Non-functional requirements
 
@@ -168,13 +234,19 @@ The application shall recognize the following keyboards:
 - Roland FP-Family, specifically FP-90
 - Korg PaX-Family, specifically Korg PaX5
 
-The application shall run in real time and provide the output in less than 10 ms on a Mac M1 using full GPU acceleration.
+The core of the application shall run in real time and provide the output in less than [MAX_LATENCY](10) milliseconds on a Mac M1 using full hardware acceleration, if necessary.
+
+The core of the application defines part which is triggered when a new MIDI event arrives, until the output is processed and a new MIDI events are published. 
+
+Multiple MIDI events may be accumulated over a time [MAX_MIDI_LATENCY](2) milliseconds. 
 
 # Training
 
 The human performance is the primary input to the network.
 
 The accompaniment parts (drums, bass, pad and rhythm) are the prediction targets.
+
+All constants defined by this document shall take default values. The default values are specified at the first use of the constant in brackets.
 
 ## Data specification
 
@@ -196,10 +268,13 @@ The events in the .json shall be dictionaries with the shared keys
 - "time" : Global time since the start of the recording
 - "type" : Event type, which is one of "note_on", "note_off", "chord", "beat", "variation"
 
+Notice that the type cannot be "invalid", as all events in the ground truth data are valid per construction. 
+
 Note events with type "note_on" and "note_off" shall have additional fields
 
-- "pitch" : Pitch of the note as a number between 0 and 128
-- "velocity" : Velocity of the note as a number between 0 and 128
+- "pitch" : Pitch of the note as a number between 0 and 127
+- "velocity" : Velocity of the note as a number between 0 and 127
+- "duration" : Predicted duration of the event, in case of a "note_on" event it is the maximum duration until an automatic note-off event is triggered, in case of a "note_off" event, it is the maximum duration in which no further note on event shall be played.
 
 Events with non-note type only define structure in the predicted music played by the network. They support playing but have no influence on the actual music produced by the software.
 
@@ -235,28 +310,38 @@ The training shall contain variations for musical phrases and tunes. The variati
 
 All data sets shall contain 5 parts including human play, drums, bass, pad, and rhythm.
 
+If the current time interval does not contain data from a part the part shall be considered silent in the past. No special treatment is required. It is expected that the part then does not produce outputs in the future as well and the events are INVALID.
+
 The musical phrases contain variations of phrases important for the genre. The tunes contain complete songs from beginning to the end or their parts.
 
 ## Training procedure
 
-The training shall occur in batches of training samples of predefined length [BATCH_LENGTH]. Each sample is a moment in time of a single recording.
+The training shall occur in batches of training samples of predefined length [BATCH_LENGTH](4). Each sample is a moment in time of a single recording.
 
 For a global time t_curr of the sample each sample with the global time t_samp shall be marked with a relative time t = t_samp - t_curr. 
 
-The time shall be encoded by t_enc = tanh([TIME_STRETCH]*t) to [-1, 1], where [TIME_STRETCH] is a hyper-parameter defining the sensitivity of the network to past events.
+The time shall be encoded by t_enc = tanh([TIME_STRETCH]*t) to [-1, 1], where [TIME_STRETCH](1.0) is a unit-less hyper-parameter defining the sensitivity of the network to past events.
 
 The times for the samples shall be recomputed during training and inference for all events.
 
-The model shall receive in a sample all events of all parts from a specified number of seconds [MAX_INPUT_TIME] but not more than [MAX_INPUT_TOKENS] in the past including the events played by the accompaniment as input in a sample.
+The model shall receive in a sample all events of all parts from a specified number of seconds [MAX_INPUT_TIME](10) but not more than [MAX_INPUT_EVENTS] in the past including the events played by the accompaniment as input in a sample.
 
 The model shall receive in a sample the desire containing the genre, genre variation, speed, chord, and the additional input like start, stop, etc. All of the inputs shall have a state "empty", which makes them irrelevant as input.
 
-The model shall predict maximum [MAX_OUTPUT_TOKENS] all events for each part from a specified number of seconds into the future.
+The model shall predict maximum [MAX_OUTPUT_EVENTS](10) events for each part from a specified maximum number of seconds [MAX_OUTPUT_TIME](2) into the future.
 
 The model shall not receive future events or future accompaniment target events as input.
 
-Each sample shall be up- or down-scaled by a maximum specified number [MAX_SCALE_VARIATION] of semitones. The actual scale shall be noted in the sample.
+Each sample shall be up- or down-scaled by a maximum specified number [MAX_SCALE_VARIATION](4) of semitones. The actual scale shall be noted in the sample.
 
-Each sample shall be slowed down or speeded up by a maximum specified number [MAX_SPEED_VARIATION] of BPMs. The actual number of BPMs shall be noted in the sample.
+Each sample shall be slowed down or speeded up by a maximum specified number [MAX_SPEED_VARIATION](20) of BPMs. The actual number of BPMs shall be noted in the sample.
 
-Each sample shall contain a pause of the human input for a specified number of bars, which is selected randomly with Laplace probability of [PAUSE_PROBABILITY].
+Each sample shall contain a pause of the human input for a number of bars, which are selected randomly with Laplace probability of [PAUSE_PROBABILITY](0.01) on each bar separately.
+
+The pauses shall only be applied to the human part.
+
+The network shall use Huber soft L1 loss for all numerical outputs. The encoding of the outputs defines how the network shall output the values.
+
+The network shall use the soft-max loss for categorical outputs, including the pitch.
+
+During the training the data shall be split into [VALIDATION_SPLIT](15%) of validation data, which is persistent over the epochs.
