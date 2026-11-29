@@ -249,16 +249,44 @@ The transformer network shall have the following layout
 
 # Non-functional requirements
 
+## Compatibility
+
 The application shall recognize the following keyboards:
 
 - Roland FP-Family, specifically FP-90
 - Korg PaX-Family, specifically Korg PaX5
+
+## Runtime
 
 The core of the application shall run in real time and provide the output in less than [MAX_LATENCY](10) milliseconds on a Mac M1 using full hardware acceleration, if necessary.
 
 The core of the application defines part which is triggered when a new MIDI event arrives, until the output is processed and a new MIDI events are published. 
 
 Multiple MIDI events may be accumulated over a time [MAX_MIDI_LATENCY](2) milliseconds. 
+
+## Python
+
+Python code shall be placed in files with capital case notation.
+
+There shall be exactly one file per class.
+
+Supporting functions may be defined out of class in the same file, if needed by other modules.
+
+Each function shall be commented in the triple quote style.
+
+The function description shall be placed as the first item in the comment.
+
+The description shall be at least one sentence but can be longer if required.
+
+The function parameters and return values shall be commented simply by writing the name followed by a colon and the description. For example "x : Position of the note".
+
+Each non-trivial block of code shall be commented.
+
+The comments of code shall always precede the line and shall not contain code.
+
+There shall not be comments behind any line.
+
+There shall not be unnecessary code ornamentation or decorative comments.
 
 # Training
 
@@ -278,23 +306,35 @@ Each genre shall contain folders containing one specific genre variation.
 
 For example, on the level of "jazz", you can find variations like "bebop" or "swing". They resemble style variations which a experienced user expects on an entertainer keyboard.
 
-Each genre variation folder shall contain .json files containing training data for each specific instance.
+Each genre variation folder shall contain JSON files containing training data for each specific instance.
 
-Each .json file shall be a list of synchronized events of the full recording in the order of time.
+Each JSON file shall be a dictionary with the following fields
+
+- "name" : Name of the tune,
+- "genre" : Genre of the tune,
+- "groove": Groove variation of the genre,
+- "tracks" : List of tracks.
+
+Each track in the JSON shall be a dictionary with the following fields
+
+- "name" : Name of the track
+- "part" : Part of the event, which is one of  "all", "human", "drums", "bass", "pad", "rhythm"
+- "instrument" : Type of the instrument playing the part
+- "volume" : Volume at which the instrument shall be played
+- "events" : List of synchronized events of the full recording in the order of time.
 
 The events in the .json shall be dictionaries with the shared keys
 
-- "part" : Part of the event, which is one of  "all", "human", "drums", "bass", "pad", "rhythm"
-- "time" : Global time since the start of the recording
-- "type" : Event type, which is one of "note_on", "note_off", "chord", "beat", "variation"
+- "time" : Global time since the start of the recording,
+- "type" : Event type, which is one of "on", "off", "chord", "beat", "variation".
 
 Notice that the type cannot be "invalid", as all events in the ground truth data are valid per construction. 
 
-Note events with type "note_on" and "note_off" shall have additional fields
+Note events with type "on" and "off" shall have additional fields
 
 - "pitch" : Pitch of the note as a number between [MIN_PITCH] and [MAX_PITCH]
 - "velocity" : Velocity of the note as a number between 0 and 127
-- "duration" : Predicted duration of the event, in case of a "note_on" event it is the maximum duration until an automatic note-off event is triggered, in case of a "note_off" event, it is the maximum duration in which no further note on event shall be played.
+- "duration" : Predicted duration of the event, in case of a "on" event it is the maximum duration until an automatic note-off event is triggered, in case of a "off" event, it is the maximum duration in which no further note on event shall be played.
 
 Events with non-note type only define structure in the predicted music played by the network. They support playing but have no influence on the actual music produced by the software.
 
@@ -308,18 +348,18 @@ The "phrase" field defines a fixed size sequence of chord functions.
 
 The possible functions shall be
 
-- "I", "II", the main positions in the respective diatonic scale
-- Modifiers like "b" and "#"
-- Substitutions for other chords marked by "s"
+- "I", "II", the main positions in the respective diatonic scale,
+- Modifiers like "b" and "#",
+- Substitutions for other chords marked by "s".
 
 A typical phrase is for example "II-Vs-I" meaning that it is a II-V-I with V being substituted by another chord, for example by a tritone. The actual type of the chord is written in the field "chord" of the same message.
 
 Events of type "beat" shall have part "all" and the fields
 
-- "bar" : Number of the bar from the start of the recording
-- "bpm" : Beats per minute. This implicitly defines the time to the next bar or beat
-- "signature" : Written out as N over M separated by a slash, e.g. "3/4"
-- "beat" : Number between 1 and N
+- "bar" : Number of the bar from the start of the recording,
+- "bpm" : Beats per minute. This implicitly defines the time to the next bar or beat,
+- "signature" : Written out as N over M separated by a slash, e.g. "3/4",
+- "beat" : Number between 1 and N.
 
 Events of type "variation" shall have part "all" and the fields
 
@@ -345,6 +385,8 @@ The time shall be encoded by t_enc = tanh([TIME_STRETCH]*t) to [-1, 1], where [T
 The times for the samples shall be recomputed during training and inference for all events.
 
 The model shall receive in a sample all events of all parts from a specified number of seconds [MAX_INPUT_TIME](10) but not more than [MAX_INPUT_EVENTS] in the past including the events played by the accompaniment as input in a sample.
+
+The duration of a note for note-on and -off events shall be computed by the data loader. The duration for note-on events is clear by definition. For note off events it is the distance to the next note-on event on the same channel with the same pitch.
 
 The model shall receive in a sample the desire containing the genre, genre variation, speed, chord, and the additional input like start, stop, etc. All of the inputs shall have a state "empty", which makes them irrelevant as input.
 
@@ -387,3 +429,19 @@ The duration loss weight shall be [LOSS_DURATION](1.0).
 The structural categorical loss weight shall be [LOSS_STRUCTURAL](0.5).
 
 During the training the data shall be split into [VALIDATION_SPLIT](15%) of validation data, which is persistent over the epochs.
+
+## Training metrics
+
+The training shall display the following metrics per epoch while running
+
+- Current total loss
+- Current validation loss
+- Maximum loss per category of the output attribute, for example maximum pitch loss
+
+The training shall save the best checkpoint per epoch during the training.
+
+On start the training script shall verify if there is already a stored checkpoint.
+
+The training shall reuse the checkpoint for initialization.
+
+If the checkpoint contains diverging architecture the checkpoint shall not be abandoned. Instead the weights stemming from unchanged architecture parts shall be reused. All others shall be reinitialized.
