@@ -147,6 +147,10 @@ The network shall memorize all its outputs and put at most [MAX_INPUT_EVENTS](10
 
 The events marked INVALID shall be ignored during the auto-regression.
 
+An event slot shall be marked INVALID if the soft-max event-type output is INVALID as the highest-probability event type.
+
+An INVALID event slot shall not be published, scheduled, or added to the auto-regressive input cache.
+
 In case that the user inputs are conflicting with the events produced by the network, the user inputs shall be given priority.
 
 The input MIDI events are encoded as tokens, one token per event.
@@ -156,15 +160,15 @@ Each token has the following trained attributes:
 - Part of the event, which is one of HUMAN, DRUMS, BASS, PAD, RHYTHM
 - Relative time to the current timer in seconds
 - Event type, which is one of INVALID, NOTE_ON, NOTE_OFF, CHORD, BEAT, VARIATION
-- Pitch of the note as a number between 0 and 127
+- Pitch of the note as a number between [MIN_PITCH](21) and [MAX_PITCH](108)
 - Velocity of the note as a number between 0 and 127
-- Duration is a number between 0 and 10 sec
+- Duration is a number between 0 and [MAX_DURATION](10) sec
 - Phrase, which is a [MAX_PHRASE_LENGTH](5) sequence of a (DEGREE, MODIFIER, ROLE), where DEGREE is one of the 0, 1, 2, ..., 7, MODIFIER is one of the STRAIGHT, FLAT, SHARP, and ROLE is one of the NOTHING, SUBSTITUTION, PASSING. The DEGREE of zero marks an unknown phrase.
 - Chord, which is a sequence of DEGREE, MODIFIER, QUALIFIER, EXT1, MODIFIER, EXT2, MODIFIER where DEGREE is one of the 0, 1, 2, ... 7, QUALIFIER is one of the MINOR, MAJOR, SUSPENDED, DOMINANT, DIMINISHED and EXT1 and EXT2 are one of the ADD9, ADD11, ADD13 and the MODIFIER is one of the STRAIGHT, FLAT, SHARP.
 - Position is a number between 1 and [MAX_PHRASE_LENGTH]
 - Signature, which is one of the 2/4, 3/4, 4/4, 6/8, and 5/4
 - Beat, which is one of the 1, ..., 6
-- BPM, which is a number between -1 and 1 linearly representing -1 = 40 and 1 = 260
+- BPM, which is a number between -1 and 1 linearly representing -1 = [MIN_BPM](40) and 1 = [MAX_BPM](260)
 - Variation, which is one of the SILENCE, INTRO, ENDING, VERSE, CHORUS, BRIDGE, FILL, BREAK
 - Intensity of the variation, which is SILENCE, SOFT, MODERATE, HARD
 
@@ -176,9 +180,11 @@ The velocity shall be encoded as a number between -1 and 1, -1 meaning silent, 1
 
 The time shall be encoded as an extra input, not as positional encoding, since the time is essential for the music application.
 
-Each encoded token shall the transformer in the order of relative time.
+Each encoded token shall pass through the transformer in the order of relative time.
 
-The part, event type, and pitch inputs shall first be represented as one-hot vectors of dimension [MAX_PITCH_DIMENSION](88). The vector [1, 0, ...] corresponds to pitch of 21. The vector [0, ..., 1] corresponds to 108. 
+The part, event type, and pitch inputs shall first be represented as one-hot vectors.
+
+The pitch input shall use a one-hot vector of dimension [MAX_PITCH_DIMENSION](88). The vector [1, 0, ...] shall correspond to pitch [MIN_PITCH]. The vector [0, ..., 1] shall correspond to pitch [MAX_PITCH].
 
 Pitches which are outside of the range of a piano keyboard shall be ignored in the input. During inference the MIDI controller shall not propagate such events to the network. During training the data loader shall not create events/tokens.
 
@@ -186,13 +192,27 @@ All tokens shall share learned MLP encoders that transform these vectors into de
 
 The pitch encoder shall produce a learned pitch embedding with [PITCH_EMBEDDING_SIZE](32) values.
 
-Non-note events and events shall use an zero vector marking invalid pitch.
+Non-note events and INVALID events shall use an all-zero pitch vector marking an empty pitch.
 
-The transformer shall return a latent feature vector, which is processed by multiple heads. The feature vector shall be obtained by an MPL combined with pooling applied to the output of the transformer block.
+The duration shall be linearly normalized from 0 to [MAX_DURATION] seconds to -1 to 1.
+
+For a NOTE_ON event, the duration shall specify the maximum lifetime until an automatic NOTE_OFF event is triggered.
+
+For a NOTE_OFF event, the duration shall specify the maximum interval until a further NOTE_ON event may be triggered.
+
+The BPM shall be linearly normalized from [MIN_BPM] to [MAX_BPM] BPM to -1 to 1.
+
+The transformer shall return a latent feature vector, which is processed by multiple heads. The feature vector shall be obtained by an MLP combined with pooling applied to the output of the transformer block.
 
 There shall be separate instrument heads for drums, bass, pad, and rhythm. This distinction allows adding or removing heads in the future without changing the entire architecture.
 
-Each instrument head shall return a constant specified number of predicted [MAX_OUTPUT_EVENTS](10) tokens in the same format as input tokens for the specific part.
+Each instrument head shall return exactly [MAX_OUTPUT_EVENTS](10) tokens as output.
+
+The tokens shall be ordered by their predicted relative time.
+
+The application shall publish valid tokens and schedule published tokens in the input cache.
+
+A new inference call shall occur for each human MIDI event or after [MAX_PREDICTION_DELAY](50) milliseconds.
 
 ## Desire 
 
@@ -201,11 +221,19 @@ The desire shall contain the following entries
 - Genre, which is one of the JAZZ, POP, FUNK, LATIN
 - Style, which is one of the STRAIGHT, SWING, SHUFFLE
 - Signature, which is one of the 2/4, 3/4, 4/4, 6/8, and 5/4
-- BPM, which is a number between -1 and 1 linearly representing -1 = 40 and 1 = 260
+- BPM, which is a number between -1 and 1 linearly representing -1 = [MIN_BPM] and 1 = [MAX_BPM]
 - Variation, which is one of the SILENCE, INTRO, ENDING, VERSE, CHORUS, BRIDGE, FILL, BREAK
 - Intensity of the variation, which is SILENCE, SOFT, MODERATE, HARD
 
-It shall be be encoded the same way as an event containing the properties in the desire.
+It shall contain an empty state for every categorical and numerical entry.
+
+The desire shall be encoded as a fixed-width vector separate from the event sequence.
+
+The desired-value vector shall be projected by an MLP and added to the pooled transformer latent feature vector before the instrument heads.
+
+A manual desire shall replace the corresponding automatically detected value.
+
+An empty manual desire shall select the corresponding automatically detected value.
 
 ## Network layout
 
@@ -218,14 +246,6 @@ The transformer network shall have the following layout
 - [MAX_INPUT_EVENTS] maximum input events,
 - Four separate output heads,
 - [MAX_OUTPUT_EVENTS] output slots per instrument.
-
-## Network output
-
-Each instrument head shall return exactly [MAX_OUTPUT_EVENTS] tokens as output ordered by the predicted relative time.
-
-The application shall publish valid tokens and schedule published tokens to the input cache.
-
-A new inference call shall occur for each human MIDI event or after [MAX_PREDICTION_DELAY](50) milliseconds.
 
 # Non-functional requirements
 
@@ -272,7 +292,7 @@ Notice that the type cannot be "invalid", as all events in the ground truth data
 
 Note events with type "note_on" and "note_off" shall have additional fields
 
-- "pitch" : Pitch of the note as a number between 0 and 127
+- "pitch" : Pitch of the note as a number between [MIN_PITCH] and [MAX_PITCH]
 - "velocity" : Velocity of the note as a number between 0 and 127
 - "duration" : Predicted duration of the event, in case of a "note_on" event it is the maximum duration until an automatic note-off event is triggered, in case of a "note_off" event, it is the maximum duration in which no further note on event shall be played.
 
@@ -332,6 +352,14 @@ The model shall predict maximum [MAX_OUTPUT_EVENTS](10) events for each part fro
 
 The model shall not receive future events or future accompaniment target events as input.
 
+The target events for each instrument shall be sorted by relative time.
+
+The earliest [MAX_OUTPUT_EVENTS] target events shall be assigned to the slots numbered from zero through [MAX_OUTPUT_EVENTS] minus one.
+
+If an instrument has fewer than [MAX_OUTPUT_EVENTS] target events, each remaining slot shall be assigned INVALID.
+
+If an instrument has more than [MAX_OUTPUT_EVENTS] target events, only the earliest [MAX_OUTPUT_EVENTS] target events shall be used.
+
 Each sample shall be up- or down-scaled by a maximum specified number [MAX_SCALE_VARIATION](4) of semitones. The actual scale shall be noted in the sample.
 
 Each sample shall be slowed down or speeded up by a maximum specified number [MAX_SPEED_VARIATION](20) of BPMs. The actual number of BPMs shall be noted in the sample.
@@ -343,5 +371,19 @@ The pauses shall only be applied to the human part.
 The network shall use Huber soft L1 loss for all numerical outputs. The encoding of the outputs defines how the network shall output the values.
 
 The network shall use the soft-max loss for categorical outputs, including the pitch.
+
+The INVALID loss weight shall be [LOSS_INVALID](1.0).
+
+The event-type loss weight shall be [LOSS_EVENT_TYPE](1.0).
+
+The pitch loss weight shall be [LOSS_PITCH](2.0).
+
+The relative-time loss weight shall be [LOSS_TIME](2.0).
+
+The velocity loss weight shall be [LOSS_VELOCITY](1.0).
+
+The duration loss weight shall be [LOSS_DURATION](1.0).
+
+The structural categorical loss weight shall be [LOSS_STRUCTURAL](0.5).
 
 During the training the data shall be split into [VALIDATION_SPLIT](15%) of validation data, which is persistent over the epochs.
